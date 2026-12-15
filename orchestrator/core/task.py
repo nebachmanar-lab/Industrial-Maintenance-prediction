@@ -4,7 +4,7 @@ This module defines the Task class, which represents an individual
 unit of work within a workflow.
 
 Each task stores its function, execution status, retry configuration,
-backoff configuration and optional timeout.
+backoff configuration, retryable exceptions and optional timeout.
 
 The constructor validates the task configuration before creating
 the Task object.
@@ -19,6 +19,12 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_DELAY = 2
 DEFAULT_BACKOFF_FACTOR = 2
 
+# Exceptions retried by default.
+DEFAULT_RETRYABLE_EXCEPTIONS = (
+    TimeoutError,
+    ConnectionError
+)
+
 
 class Task:
 
@@ -30,7 +36,8 @@ class Task:
         max_retries=None,
         retry_delay=DEFAULT_RETRY_DELAY,
         backoff_factor=DEFAULT_BACKOFF_FACTOR,
-        timeout=None
+        timeout=None,
+        retryable_exceptions=None
     ):
 
         # Validate the task ID
@@ -86,6 +93,29 @@ class Task:
                     "timeout must be a positive number or None"
                 )
 
+        # Apply default retryable exceptions when none are provided.
+        if retryable_exceptions is None:
+            retryable_exceptions = DEFAULT_RETRYABLE_EXCEPTIONS
+
+        # Accept only a tuple or list of exception classes.
+        if not isinstance(retryable_exceptions, (tuple, list)):
+            raise ValueError(
+                "retryable_exceptions must be a tuple or list "
+                "of exception classes"
+            )
+
+        # Validate every configured exception class.
+        for exception_class in retryable_exceptions:
+
+            if (
+                not isinstance(exception_class, type)
+                or not issubclass(exception_class, Exception)
+            ):
+                raise ValueError(
+                    "Every retryable exception must be an "
+                    "Exception subclass"
+                )
+
         # Store the task's information
         self.task_id = task_id
         self.function = function
@@ -103,3 +133,6 @@ class Task:
 
         # Store execution timeout
         self.timeout = timeout
+
+        # Store task-specific retryable exceptions as a tuple.
+        self.retryable_exceptions = tuple(retryable_exceptions)

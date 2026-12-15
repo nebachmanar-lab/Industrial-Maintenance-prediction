@@ -397,6 +397,148 @@ class Scheduler:
         )
 
     # ---------------------------------------------------------
+    # 7.5. RECOVER INTERRUPTED DAG RUNS
+    # ---------------------------------------------------------
+
+    def recover_interrupted_runs(self):
+        """
+        Find DAG runs left in RUNNING state and resume them.
+
+        This method must be called before the scheduler starts.
+        It assumes that only one application instance is running.
+        """
+
+        # Recovery requires a configured Metadata Store.
+        if self.metadata_store is None:
+            logger.warning(
+                "Recovery skipped: no Metadata Store configured."
+            )
+            return []
+
+        # Recovery must happen before normal scheduling begins.
+        with self.lock:
+
+            if (
+                self.scheduler_thread is not None
+                and self.scheduler_thread.is_alive()
+            ):
+                raise RuntimeError(
+                    "Cannot recover runs after the scheduler has started."
+                )
+
+            # Ensure that no DAG is already executing.
+            if any(
+                schedule["is_running"]
+                for schedule in self.scheduled_dags.values()
+            ):
+                raise RuntimeError(
+                    "Cannot recover while a DAG execution is active."
+                )
+
+            # Create a snapshot of the registered DAGs.
+            registered_dags = {
+                dag_id: schedule["dag"]
+                for dag_id, schedule in self.scheduled_dags.items()
+            }
+
+        # Retrieve persisted DAG runs from PostgreSQL.
+        dag_runs = self.metadata_store.get_dag_runs()
+
+        # Keep track of successfully recovered runs.
+        recovered_runs = []
+
+        # Keep track of runs that could not be recovered.
+        recovery_errors = []
+
+        # Inspect every persisted DAG run.
+        for run in dag_runs:
+
+            # Only RUNNING runs are candidates for recovery.
+            if run["status"].upper() != "RUNNING":
+                continue
+
+            # Retrieve the DAG associated with this run.
+            dag_id = run["dag_id"]
+
+            # Retrieve the original run identifier.
+            run_id = str(run["run_id"])
+
+            # Ensure that the DAG is registered in this application.
+            if dag_id not in registered_dags:
+                logger.warning(
+                    "Cannot recover run '%s': DAG '%s' is not registered.",
+                    run_id,
+                    dag_id
+                )
+                continue
+
+            try:
+
+                logger.info(
+                    "Recovering interrupted run '%s' of DAG '%s'.",
+                    run_id,
+                    dag_id
+                )
+
+                # Create an execution engine for the original DAG.
+                engine = ExecutionEngine(
+                    registered_dags[dag_id],
+                    metadata_store=self.metadata_store
+                )
+
+                # Resume the existing run instead of creating a new one.
+                engine.resume(run_id)
+
+                # Retrieve the updated run status from PostgreSQL.
+                updated_run = self.metadata_store.get_dag_run(run_id)
+
+                # Ensure recovery actually updated the run.
+                if (
+                    updated_run is None
+                    or updated_run["status"].upper() == "RUNNING"
+                ):
+                    raise RuntimeError(
+                        "Recovery finished without updating the run status."
+                    )
+
+                # Record the recovered run.
+                recovered_runs.append({
+                    "run_id": run_id,
+                    "dag_id": dag_id,
+                    "status": updated_run["status"]
+                })
+
+                logger.info(
+                    "Run '%s' recovered with status '%s'.",
+                    run_id,
+                    updated_run["status"]
+                )
+
+            except Exception as error:
+
+                # Record the failure so startup cannot silently ignore it.
+                recovery_errors.append({
+                    "run_id": run_id,
+                    "dag_id": dag_id,
+                    "error": str(error)
+                })
+
+                logger.exception(
+                    "Could not recover run '%s'.",
+                    run_id
+                )
+
+        # Do not start normal scheduling if a recovery attempt failed.
+        if recovery_errors:
+            raise RuntimeError(
+                f"Recovery failed for {len(recovery_errors)} run(s). "
+                "Normal scheduling must not start."
+            )
+
+        # Return the successfully recovered runs.
+        return recovered_runs
+
+    # ---------------------------------------------------------
     # 8. MAIN SCHEDULING LOOP
     # ---------------------------------------------------------
 

@@ -1,20 +1,14 @@
 
-# Import asynccontextmanager to manage application startup and shutdown.
+# Import required modules.
+import logging
 from contextlib import asynccontextmanager
 
-# Import FastAPI to create the API application.
 from fastapi import FastAPI
 
-# Import the existing MetadataStore.
+# Import orchestrator components.
 from core.metadata_store import MetadataStore
-
-# Import the Task class.
 from core.task import Task
-
-# Import the DAG class.
 from core.dag_manager import DAG
-
-# Import the Scheduler class.
 from core.scheduler import Scheduler
 
 # Import the API router.
@@ -22,20 +16,28 @@ from api.routes import router
 
 
 # -------------------------
+# LOGGING
+# -------------------------
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# -------------------------
 # TASK DEFINITIONS
 # -------------------------
 
-# Define the first task: simulate retrieving sensor data.
+# Simulate retrieving sensor data.
 def fetch_sensor_data():
     print("Fetching industrial sensor data...")
 
 
-# Define the second task: simulate validating sensor measurements.
+# Simulate validating sensor measurements.
 def validate_sensor_data():
     print("Validating sensor measurements...")
 
 
-# Define the third task: simulate storing sensor measurements.
+# Simulate storing sensor measurements.
 def store_sensor_data():
     print("Saving measurements...")
 
@@ -45,48 +47,46 @@ def store_sensor_data():
 # -------------------------
 
 def create_scheduler():
+
     # Create the predictive maintenance DAG.
     dag = DAG(
         dag_id="predictive_maintenance",
         description="Scheduled predictive maintenance workflow"
     )
 
-    # Add the first task to the DAG.
+    # Register tasks.
     dag.add_task(
         Task("fetch_data", fetch_sensor_data)
     )
 
-    # Add the second task to the DAG.
     dag.add_task(
         Task("validate_data", validate_sensor_data)
     )
 
-    # Add the third task to the DAG.
     dag.add_task(
         Task("store_data", store_sensor_data)
     )
 
-    # Define the execution order between tasks.
+    # Define task dependencies.
     dag.add_dependency("fetch_data", "validate_data")
     dag.add_dependency("validate_data", "store_data")
 
-    # Create the PostgreSQL metadata store.
+    # Create PostgreSQL metadata storage.
     metadata_store = MetadataStore()
 
-    # Create the scheduler and connect it to PostgreSQL.
+    # Create the scheduler.
     scheduler = Scheduler(
         check_interval=0.5,
         metadata_store=metadata_store
     )
 
-    # Register the DAG for automatic execution every five seconds.
+    # Register the DAG.
     scheduler.register_dag(
         dag,
         interval_seconds=5,
         run_immediately=True
     )
 
-    # Return the configured scheduler.
     return scheduler
 
 
@@ -94,26 +94,33 @@ def create_scheduler():
 # FASTAPI APPLICATION
 # -------------------------
 
-# Create the scheduler once when the application module is loaded.
+# Create the scheduler.
 scheduler = create_scheduler()
 
 
-# Define the application lifecycle.
+# Manage application startup and shutdown.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
-    # Make the scheduler accessible to all API routes.
+    # Make the scheduler accessible to API routes.
     app.state.scheduler = scheduler
 
-    # Start automatic DAG scheduling when the API starts.
+    # Recover interrupted DAG runs before starting normal scheduling.
+    recovered_runs = scheduler.recover_interrupted_runs()
+
+    logger.info(
+        "Startup recovery completed. Recovered %s run(s).",
+        len(recovered_runs)
+    )
+
+    # Start automatic scheduling.
     scheduler.start()
 
     try:
-        # Keep the API running and accepting requests.
         yield
 
     finally:
-        # Stop the scheduler safely when the API shuts down.
+        # Stop the scheduler safely during shutdown.
         scheduler.stop(wait=True)
 
 
@@ -128,5 +135,5 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Register all API endpoints.
+# Register API endpoints.
 app.include_router(router)

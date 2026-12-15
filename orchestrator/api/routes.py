@@ -1,20 +1,19 @@
 
-# Import logging to record unexpected API errors.
 import logging
+import threading
+import uuid
 
-# Import timedelta to convert backfill intervals into durations.
-from datetime import timedelta
+from copy import deepcopy
+from datetime import datetime, timezone, timedelta
 
-# Import FastAPI tools for defining routes and handling HTTP errors.
 from fastapi import APIRouter, HTTPException, Query, Request
 
-# Import the existing backfill component.
 from core.backfill_manager import BackfillManager
 
-# Import the API request and response schemas.
 from api.schemas import (
     BackfillRequest,
-    BackfillResponse,
+    BackfillSubmissionResponse,
+    BackfillJobResponse,
     DAGInfo,
     RunDetailsResponse,
     RunSummary,
@@ -22,11 +21,23 @@ from api.schemas import (
 )
 
 
-# Create the API router that groups all orchestrator endpoints.
 router = APIRouter()
 
-# Create a logger for this module.
 logger = logging.getLogger(__name__)
+
+
+# -------------------------
+# BACKFILL JOB REGISTRY
+# -------------------------
+
+# In-memory storage for background backfill jobs.
+_BACKFILL_JOBS = {}
+
+# Protects concurrent access to job information.
+_BACKFILL_LOCK = threading.RLock()
+
+# Prevents simultaneous backfills for the same DAG.
+_DAG_BACKFILL_LOCKS = {}
 
 
 # -------------------------
@@ -34,56 +45,54 @@ logger = logging.getLogger(__name__)
 # -------------------------
 
 def get_scheduler(request: Request):
-    # Retrieve the existing scheduler from the FastAPI application.
-    scheduler = request.app.state.scheduler
 
-    # Ensure that the application has a scheduler configured.
+    scheduler = getattr(
+        request.app.state,
+        "scheduler",
+        None
+    )
+
     if scheduler is None:
         raise HTTPException(
             status_code=503,
             detail="Scheduler is not available."
         )
 
-    # Return the existing scheduler instance.
     return scheduler
 
 
 def get_metadata_store(scheduler):
-    # Retrieve the database metadata store from the scheduler.
+
     metadata_store = scheduler.metadata_store
 
-    # Ensure that database persistence is configured.
     if metadata_store is None:
         raise HTTPException(
             status_code=503,
             detail="Metadata store is not configured."
         )
 
-    # Return the existing metadata store.
     return metadata_store
 
 
 def get_registered_dag(scheduler, dag_id: str):
-    # Check whether the requested DAG is registered.
+
     if dag_id not in scheduler.scheduled_dags:
         raise HTTPException(
             status_code=404,
             detail=f"DAG '{dag_id}' was not found."
         )
 
-    # Return the actual DAG object stored by the scheduler.
     return scheduler.scheduled_dags[dag_id]["dag"]
 
 
 def validate_timezone(value, parameter_name: str):
-    # Ensure the supplied date exists.
+
     if value is None:
         raise HTTPException(
             status_code=400,
             detail=f"{parameter_name} is required."
         )
 
-    # Reject naive datetimes because logical dates must include a timezone.
     if value.tzinfo is None or value.utcoffset() is None:
         raise HTTPException(
             status_code=400,
@@ -92,7 +101,7 @@ def validate_timezone(value, parameter_name: str):
 
 
 def convert_run_to_summary(run: dict) -> RunSummary:
-    # Convert a database record into the public API response format.
+
     return RunSummary(
         run_id=str(run["run_id"]),
         dag_id=run["dag_id"],
@@ -109,35 +118,32 @@ def convert_run_to_summary(run: dict) -> RunSummary:
 
 @router.get("/health")
 def health_check(request: Request):
-    # Retrieve the scheduler configured in the application.
+
     scheduler = get_scheduler(request)
 
-    # Check whether the scheduler thread is currently alive.
     scheduler_running = (
         scheduler.scheduler_thread is not None
         and scheduler.scheduler_thread.is_alive()
     )
 
-    # Check database connectivity without exposing database credentials.
     database_connected = False
 
     if scheduler.metadata_store is not None:
+
         try:
             database_connected = bool(
                 scheduler.metadata_store.test_connection()
             )
+
         except Exception:
-            # Keep the API available so its health response can report failure.
             logger.exception("Database health check failed.")
 
-    # Report an overall state based on the two dependencies.
     overall_status = (
         "healthy"
         if scheduler_running and database_connected
         else "degraded"
     )
 
-    # Return the health information.
     return {
         "status": overall_status,
         "scheduler_running": scheduler_running,
@@ -151,13 +157,11 @@ def health_check(request: Request):
 
 @router.get("/dags", response_model=list[DAGInfo])
 def list_dags(request: Request):
-    # Retrieve the scheduler.
+
     scheduler = get_scheduler(request)
 
-    # Get the information of all registered DAGs.
     schedules = scheduler.get_schedule_info()
 
-    # Convert each schedule record into its API schema.
     return [
         DAGInfo(dag_id=dag_id, **information)
         for dag_id, information in schedules.items()
@@ -166,24 +170,23 @@ def list_dags(request: Request):
 
 @router.get("/dags/{dag_id}", response_model=DAGInfo)
 def get_dag(dag_id: str, request: Request):
-    # Retrieve the scheduler.
+
     scheduler = get_scheduler(request)
 
-    # Ensure the requested DAG exists.
     get_registered_dag(scheduler, dag_id)
 
-    # Retrieve the schedule information for this DAG.
     information = scheduler.get_schedule_info().get(dag_id)
 
-    # Return a 404 if schedule information is unexpectedly missing.
     if information is None:
         raise HTTPException(
             status_code=404,
             detail=f"Schedule information for '{dag_id}' was not found."
         )
 
-    # Return the DAG information.
-    return DAGInfo(dag_id=dag_id, **information)
+    return DAGInfo(
+        dag_id=dag_id,
+        **information
+    )
 
 
 @router.post(
@@ -191,31 +194,26 @@ def get_dag(dag_id: str, request: Request):
     response_model=TriggerResponse
 )
 def trigger_dag(dag_id: str, request: Request):
-    # Retrieve the scheduler.
+
     scheduler = get_scheduler(request)
 
-    # Ensure the requested DAG is registered.
     get_registered_dag(scheduler, dag_id)
 
     try:
-        # Request a manual execution through the existing scheduler.
         scheduler.trigger_dag(dag_id)
 
     except RuntimeError as error:
-        # A DAG that is already running cannot be triggered again.
         raise HTTPException(
             status_code=409,
             detail=str(error)
         )
 
     except ValueError as error:
-        # Convert invalid scheduler requests into HTTP 400 responses.
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
 
-    # Confirm that the trigger request was accepted.
     return TriggerResponse(
         dag_id=dag_id,
         message="DAG trigger request accepted."
@@ -224,31 +222,26 @@ def trigger_dag(dag_id: str, request: Request):
 
 @router.post("/dags/{dag_id}/pause")
 def pause_dag(dag_id: str, request: Request):
-    # Retrieve the scheduler.
+
     scheduler = get_scheduler(request)
 
-    # Ensure the requested DAG is registered.
     get_registered_dag(scheduler, dag_id)
 
     try:
-        # Pause automatic scheduling for this DAG.
         scheduler.pause_dag(dag_id)
 
     except RuntimeError as error:
-        # Report conflicting states, such as an already paused DAG.
         raise HTTPException(
             status_code=409,
             detail=str(error)
         )
 
     except ValueError as error:
-        # Report invalid requests.
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
 
-    # Confirm the operation.
     return {
         "dag_id": dag_id,
         "message": "Automatic scheduling paused."
@@ -257,31 +250,26 @@ def pause_dag(dag_id: str, request: Request):
 
 @router.post("/dags/{dag_id}/resume")
 def resume_dag(dag_id: str, request: Request):
-    # Retrieve the scheduler.
+
     scheduler = get_scheduler(request)
 
-    # Ensure the requested DAG is registered.
     get_registered_dag(scheduler, dag_id)
 
     try:
-        # Resume automatic scheduling for this DAG.
         scheduler.resume_dag(dag_id)
 
     except RuntimeError as error:
-        # Report conflicting states, such as a DAG that is not paused.
         raise HTTPException(
             status_code=409,
             detail=str(error)
         )
 
     except ValueError as error:
-        # Report invalid requests.
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
 
-    # Confirm the operation.
     return {
         "dag_id": dag_id,
         "message": "Automatic scheduling resumed."
@@ -300,43 +288,39 @@ def list_runs(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ):
-    # Retrieve the scheduler and its metadata store.
+
     scheduler = get_scheduler(request)
+
     metadata_store = get_metadata_store(scheduler)
 
-    # If a DAG ID is supplied, ensure that it exists.
     if dag_id is not None:
         get_registered_dag(scheduler, dag_id)
 
     try:
-        # Retrieve execution records from PostgreSQL.
-        runs = metadata_store.get_dag_runs(dag_id=dag_id)
 
-        # Optionally filter the results by execution status.
+        runs = metadata_store.get_dag_runs(
+            dag_id=dag_id
+        )
+
         if status is not None:
             runs = [
                 run for run in runs
                 if run["status"].upper() == status.upper()
             ]
 
-        # Apply pagination after filtering.
         selected_runs = runs[offset:offset + limit]
 
-        # Convert database records into API response objects.
         return [
             convert_run_to_summary(run)
             for run in selected_runs
         ]
 
     except HTTPException:
-        # Preserve intentional HTTP errors.
         raise
 
     except Exception:
-        # Log database or retrieval failures.
         logger.exception("Could not retrieve DAG runs.")
 
-        # Return a service error without exposing internal details.
         raise HTTPException(
             status_code=503,
             detail="Could not retrieve execution history."
@@ -348,36 +332,33 @@ def list_runs(
     response_model=RunDetailsResponse
 )
 def get_run_details(run_id: str, request: Request):
-    # Retrieve the scheduler and its metadata store.
+
     scheduler = get_scheduler(request)
+
     metadata_store = get_metadata_store(scheduler)
 
     try:
-        # Retrieve the requested DAG run.
+
         run = metadata_store.get_dag_run(run_id)
 
-        # Check whether the run exists.
         if run is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"Run '{run_id}' was not found."
             )
 
-        # Retrieve every task execution belonging to this run.
         task_executions = metadata_store.get_task_executions(run_id)
 
-        # Prepare a dictionary containing the attempts of each task.
         task_attempts = {}
 
-        # Retrieve the attempts for each task execution.
         for task_execution in task_executions:
+
             execution_id = task_execution["id"]
 
             task_attempts[str(execution_id)] = (
                 metadata_store.get_task_attempts(execution_id)
             )
 
-        # Return the run, task executions, and attempt history.
         return RunDetailsResponse(
             run=convert_run_to_summary(run),
             task_executions=task_executions,
@@ -385,14 +366,11 @@ def get_run_details(run_id: str, request: Request):
         )
 
     except HTTPException:
-        # Preserve intentional HTTP errors.
         raise
 
     except Exception:
-        # Log unexpected retrieval failures.
         logger.exception("Could not retrieve run details.")
 
-        # Return a service error.
         raise HTTPException(
             status_code=503,
             detail="Could not retrieve run details."
@@ -400,54 +378,193 @@ def get_run_details(run_id: str, request: Request):
 
 
 # -------------------------
-# BACKFILL
+# BACKGROUND BACKFILL
 # -------------------------
+
+def update_backfill_progress(job_id, event):
+    """Update a job after a logical date event."""
+
+    with _BACKFILL_LOCK:
+
+        job = _BACKFILL_JOBS.get(job_id)
+
+        if job is None:
+            return
+
+        if event["event"] == "date_started":
+
+            job["current_logical_date"] = event["logical_date"]
+
+        elif event["event"] == "date_completed":
+
+            result = event["result"]
+
+            job["results"].append(result)
+
+            job["completed"] += 1
+
+            job["current_logical_date"] = None
+
+            if result["status"] == "SUCCESS":
+                job["successful"] += 1
+
+            elif result["status"] == "FAILED":
+                job["failed"] += 1
+
+            elif result["status"] == "SKIPPED":
+                job["skipped"] += 1
+
+
+def execute_backfill_job(
+    job_id,
+    dag_id,
+    mode,
+    manager,
+    arguments
+):
+    """Execute the backfill independently of the HTTP request."""
+
+    with _BACKFILL_LOCK:
+        dag_lock = _DAG_BACKFILL_LOCKS[dag_id]
+
+    try:
+
+        # Serialize backfill jobs belonging to the same DAG.
+        with dag_lock:
+
+            with _BACKFILL_LOCK:
+
+                job = _BACKFILL_JOBS[job_id]
+
+                job["status"] = "RUNNING"
+
+                job["started_at"] = datetime.now(timezone.utc)
+
+            callback = lambda event: update_backfill_progress(
+                job_id,
+                event
+            )
+
+            # SELECTIVE BACKFILL
+            if mode == "SELECTIVE":
+
+                manager.selective_backfill(
+                    logical_dates=arguments["logical_dates"],
+                    mode=arguments["selective_mode"],
+                    progress_callback=callback
+                )
+
+            # FULL BACKFILL
+            elif mode == "FULL":
+
+                manager.full_backfill(
+                    start_date=arguments["start_date"],
+                    end_date=arguments["end_date"],
+                    interval=arguments["interval"],
+                    progress_callback=callback
+                )
+
+            # INCREMENTAL BACKFILL
+            else:
+
+                manager.incremental_backfill(
+                    start_date=arguments["start_date"],
+                    end_date=arguments["end_date"],
+                    interval=arguments["interval"],
+                    progress_callback=callback
+                )
+
+            with _BACKFILL_LOCK:
+
+                job = _BACKFILL_JOBS[job_id]
+
+                job["status"] = "COMPLETED"
+
+                job["completed_at"] = datetime.now(timezone.utc)
+
+                job["current_logical_date"] = None
+
+    except Exception as error:
+
+        logger.exception(
+            "Background backfill job %s failed.",
+            job_id
+        )
+
+        with _BACKFILL_LOCK:
+
+            job = _BACKFILL_JOBS.get(job_id)
+
+            if job is not None:
+
+                job["status"] = "FAILED"
+
+                job["error"] = str(error)
+
+                job["completed_at"] = datetime.now(timezone.utc)
+
+                job["current_logical_date"] = None
+
 
 @router.post(
     "/dags/{dag_id}/backfill",
-    response_model=BackfillResponse
+    response_model=BackfillSubmissionResponse,
+    status_code=202
 )
 def backfill_dag(
     dag_id: str,
     backfill_request: BackfillRequest,
     request: Request
 ):
-    # Retrieve the scheduler and database connection manager.
+
     scheduler = get_scheduler(request)
+
     metadata_store = get_metadata_store(scheduler)
 
-    # Retrieve the DAG object that will be backfilled.
     dag = get_registered_dag(scheduler, dag_id)
 
-    # Create the backfill manager using the existing orchestrator components.
-    manager = BackfillManager(
-        dag=dag,
-        metadata_store=metadata_store
-    )
-
     try:
-        # SELECTIVE backfill uses explicitly supplied logical dates.
+
+        manager = BackfillManager(
+            dag=dag,
+            metadata_store=metadata_store
+        )
+
+        # -------------------------
+        # SELECTIVE VALIDATION
+        # -------------------------
+
         if backfill_request.mode == "SELECTIVE":
 
-            # Ensure that at least one date was supplied.
             if not backfill_request.logical_dates:
                 raise HTTPException(
                     status_code=400,
                     detail="SELECTIVE backfill requires logical_dates."
                 )
 
-            # Validate each supplied logical date.
-            for logical_date in backfill_request.logical_dates:
-                validate_timezone(logical_date, "logical_date")
-
-            # Execute selective backfill using the requested strategy.
-            results = manager.selective_backfill(
-                logical_dates=backfill_request.logical_dates,
-                mode=backfill_request.selective_mode
+            selected_dates = manager._validate_logical_dates(
+                backfill_request.logical_dates
             )
 
+            if not selected_dates:
+                raise HTTPException(
+                    status_code=400,
+                    detail="SELECTIVE backfill requires at least one valid date."
+                )
+
+            arguments = {
+                "logical_dates": selected_dates,
+                "selective_mode": backfill_request.selective_mode
+            }
+
+            total = len(selected_dates)
+
+        # -------------------------
+        # DATE RANGE VALIDATION
+        # -------------------------
+
         else:
-            # FULL and INCREMENTAL backfills require a date range.
+
             validate_timezone(
                 backfill_request.start_date,
                 "start_date"
@@ -458,71 +575,138 @@ def backfill_dag(
                 "end_date"
             )
 
-            # Convert the requested interval into a timedelta.
             interval = timedelta(
                 days=backfill_request.interval_days
             )
 
-            # Execute a full backfill when requested.
-            if backfill_request.mode == "FULL":
-                results = manager.full_backfill(
-                    start_date=backfill_request.start_date,
-                    end_date=backfill_request.end_date,
-                    interval=interval
+            manager._validate_parameters(
+                backfill_request.start_date,
+                backfill_request.end_date,
+                interval
+            )
+
+            arguments = {
+                "start_date": backfill_request.start_date,
+                "end_date": backfill_request.end_date,
+                "interval": interval
+            }
+
+            total = sum(
+                1
+                for _ in manager._generate_logical_dates(
+                    backfill_request.start_date,
+                    backfill_request.end_date,
+                    interval
                 )
+            )
 
-            # Otherwise execute an incremental backfill.
-            else:
-                results = manager.incremental_backfill(
-                    start_date=backfill_request.start_date,
-                    end_date=backfill_request.end_date,
-                    interval=interval
-                )
+        # -------------------------
+        # CREATE BACKFILL JOB
+        # -------------------------
 
-        # Count the results by execution status.
-        successful = sum(
-            result["status"] == "SUCCESS"
-            for result in results
+        job_id = str(uuid.uuid4())
+
+        with _BACKFILL_LOCK:
+
+            if dag_id not in _DAG_BACKFILL_LOCKS:
+                _DAG_BACKFILL_LOCKS[dag_id] = threading.Lock()
+
+            _BACKFILL_JOBS[job_id] = {
+                "job_id": job_id,
+                "dag_id": dag_id,
+                "mode": backfill_request.mode,
+                "status": "QUEUED",
+                "total": total,
+                "completed": 0,
+                "successful": 0,
+                "failed": 0,
+                "skipped": 0,
+                "current_logical_date": None,
+                "results": [],
+                "error": None,
+                "created_at": datetime.now(timezone.utc),
+                "started_at": None,
+                "completed_at": None
+            }
+
+        # -------------------------
+        # START BACKGROUND THREAD
+        # -------------------------
+
+        worker = threading.Thread(
+            target=execute_backfill_job,
+            args=(
+                job_id,
+                dag_id,
+                backfill_request.mode,
+                manager,
+                arguments
+            ),
+            name=f"backfill-{job_id}",
+            daemon=True
         )
 
-        failed = sum(
-            result["status"] == "FAILED"
-            for result in results
-        )
+        try:
 
-        skipped = sum(
-            result["status"] == "SKIPPED"
-            for result in results
-        )
+            worker.start()
 
-        # Return the backfill summary and individual execution results.
-        return BackfillResponse(
+        except Exception:
+
+            with _BACKFILL_LOCK:
+                _BACKFILL_JOBS.pop(job_id, None)
+
+            raise
+
+        # Return immediately without waiting for execution.
+        return BackfillSubmissionResponse(
+            job_id=job_id,
             dag_id=dag_id,
             mode=backfill_request.mode,
-            total=len(results),
-            successful=successful,
-            failed=failed,
-            skipped=skipped,
-            results=results
+            status="QUEUED",
+            message="Backfill job accepted and queued."
         )
 
     except HTTPException:
-        # Preserve intentional HTTP errors.
         raise
 
-    except ValueError as error:
-        # Convert invalid backfill parameters into HTTP 400 responses.
+    except (ValueError, TypeError) as error:
+
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
 
     except Exception:
-        # Log unexpected execution or persistence failures.
-        logger.exception("Backfill request failed.")
 
-        # Return a server error without exposing internal details.
+        logger.exception("Could not submit backfill job.")
+
         raise HTTPException(
             status_code=500,
-            detail="Backfill execution failed."
+            detail="Could not submit backfill job."
         )
+
+
+# -------------------------
+# BACKFILL STATUS
+# -------------------------
+
+@router.get(
+    "/backfills/{job_id}",
+    response_model=BackfillJobResponse
+)
+def get_backfill_status(job_id: str):
+
+    with _BACKFILL_LOCK:
+
+        job = _BACKFILL_JOBS.get(job_id)
+
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Backfill job '{job_id}' was not found."
+            )
+
+        # Return a safe snapshot of the job.
+        job_snapshot = deepcopy(job)
+
+    return BackfillJobResponse(**job_snapshot)
