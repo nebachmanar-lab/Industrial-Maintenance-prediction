@@ -3,7 +3,8 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
 # Import orchestrator components.
 from core.metadata_store import MetadataStore
@@ -134,6 +135,20 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+
+# -------------------------
+# PROMETHEUS METRICS
+# -------------------------
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST
+    )
+
 
 # Register API endpoints.
 app.include_router(router)

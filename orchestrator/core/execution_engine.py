@@ -5,7 +5,7 @@ import logging
 # Import multiprocessing to support task timeouts.
 import multiprocessing
 
-# Import time to implement retry delays.
+# Import time to implement retry delays and measure durations.
 import time
 
 # Import importlib to reconstruct exceptions raised in worker processes.
@@ -32,19 +32,26 @@ from core.task_execution import TaskExecution
 # Import the individual attempt model.
 from core.task_attempt import TaskAttempt
 
+# Import Prometheus metrics.
+from core.metrics import (
+    DAG_RUNS_TOTAL,
+    TASK_EXECUTIONS_TOTAL,
+    TASK_ATTEMPTS_TOTAL,
+    TASK_RETRIES_TOTAL,
+    TASK_ATTEMPT_DURATION,
+    ACTIVE_DAG_RUNS
+)
+
 
 # Define the worker function used by timeout-enabled tasks.
 def execute_task_worker(function, connection):
 
     try:
-        # Execute the task function.
         function()
 
-        # Send a successful result to the parent process.
         connection.send(("SUCCESS", None, None, None))
 
     except Exception as error:
-        # Send exception information to the parent process.
         connection.send((
             "ERROR",
             type(error).__module__,
@@ -53,7 +60,6 @@ def execute_task_worker(function, connection):
         ))
 
     finally:
-        # Always close the worker's communication connection.
         connection.close()
 
 
@@ -103,7 +109,6 @@ logger = logging.getLogger(__name__)
 # Define the main execution engine.
 class ExecutionEngine:
 
-    # Initialize the engine with a DAG and optional metadata storage.
     def __init__(self, dag, metadata_store=None):
 
         self.dag = dag
@@ -120,6 +125,40 @@ class ExecutionEngine:
         self.dag_runs = []
         self.task_executions = []
         self.task_attempts = []
+
+    # --------------------------------------------------
+    # Prometheus metric helpers
+    # --------------------------------------------------
+
+    def _record_task_execution(self, task_id, status):
+
+        TASK_EXECUTIONS_TOTAL.labels(
+            dag_id=self.dag.dag_id,
+            task_id=task_id,
+            status=status
+        ).inc()
+
+    def _record_task_attempt(self, task_id, status):
+
+        TASK_ATTEMPTS_TOTAL.labels(
+            dag_id=self.dag.dag_id,
+            task_id=task_id,
+            status=status
+        ).inc()
+
+    def _record_task_retry(self, task_id):
+
+        TASK_RETRIES_TOTAL.labels(
+            dag_id=self.dag.dag_id,
+            task_id=task_id
+        ).inc()
+
+    def _record_dag_run(self, status):
+
+        DAG_RUNS_TOTAL.labels(
+            dag_id=self.dag.dag_id,
+            status=status
+        ).inc()
 
     # --------------------------------------------------
     # Persist DAG run metadata
@@ -203,20 +242,16 @@ class ExecutionEngine:
 
     def _execute_task(self, task):
 
-        # Execute directly when the task has no timeout.
         if task.timeout is None:
             task.function()
             return
 
-        # Use spawn to create a fresh worker process.
         context = multiprocessing.get_context("spawn")
 
-        # Create a one-way communication pipe.
         parent_connection, child_connection = context.Pipe(
             duplex=False
         )
 
-        # Create the worker process.
         process = context.Process(
             target=execute_task_worker,
             args=(task.function, child_connection)
@@ -233,7 +268,6 @@ class ExecutionEngine:
         child_connection.close()
 
         try:
-            # Check whether a result arrives within the timeout.
             if parent_connection.poll(task.timeout):
 
                 result = parent_connection.recv()
@@ -254,7 +288,6 @@ class ExecutionEngine:
                 error_name = result[2]
                 error_message = result[3]
 
-                # Reconstruct built-in and importable custom exceptions.
                 raise reconstruct_exception(
                     error_module,
                     error_name,
@@ -300,6 +333,9 @@ class ExecutionEngine:
         blocked_tasks = set()
         run_task_executions = []
 
+        # Track active DAG runs.
+        ACTIVE_DAG_RUNS.inc()
+
         try:
             for task_id in execution_order:
 
@@ -318,6 +354,11 @@ class ExecutionEngine:
                     task.status = "BLOCKED"
                     task_execution.block()
                     self._save_task_execution(task_execution)
+
+                    self._record_task_execution(
+                        task_id,
+                        "BLOCKED"
+                    )
 
                     logger.warning(
                         f"Task {task_id} blocked because "
@@ -355,14 +396,30 @@ class ExecutionEngine:
                     try:
                         task.status = "RUNNING"
 
-                        self._execute_task(task)
+                        # Measure the duration of this attempt.
+                        with TASK_ATTEMPT_DURATION.labels(
+                            dag_id=self.dag.dag_id,
+                            task_id=task_id
+                        ).time():
+                            self._execute_task(task)
 
                         task.status = "SUCCESS"
+
                         task_attempt.finish("SUCCESS")
                         self._save_task_attempt(task_attempt)
 
+                        self._record_task_attempt(
+                            task_id,
+                            "SUCCESS"
+                        )
+
                         task_execution.finish("SUCCESS")
                         self._save_task_execution(task_execution)
+
+                        self._record_task_execution(
+                            task_id,
+                            "SUCCESS"
+                        )
 
                         logger.info(
                             f"Task {task_id} completed successfully "
@@ -372,17 +429,23 @@ class ExecutionEngine:
                         task_succeeded = True
                         break
 
-                    # Retry only exceptions configured for this task.
                     except task.retryable_exceptions as error:
 
                         task_attempt.finish("FAILED", error=error)
                         self._save_task_attempt(task_attempt)
+
+                        self._record_task_attempt(
+                            task_id,
+                            "FAILED"
+                        )
 
                         if task.retry_count < task.max_retries:
 
                             task.retry_count += 1
                             task_execution.record_retry()
                             self._save_task_execution(task_execution)
+
+                            self._record_task_retry(task_id)
 
                             task.status = "RETRYING"
 
@@ -412,6 +475,11 @@ class ExecutionEngine:
 
                             self._save_task_execution(task_execution)
 
+                            self._record_task_execution(
+                                task_id,
+                                "FAILED"
+                            )
+
                             logger.error(
                                 f"Task {task_id} failed after exhausting "
                                 f"{task.max_retries} retries: {error}"
@@ -424,6 +492,11 @@ class ExecutionEngine:
                         task_attempt.finish("FAILED", error=error)
                         self._save_task_attempt(task_attempt)
 
+                        self._record_task_attempt(
+                            task_id,
+                            "FAILED"
+                        )
+
                         task.status = "FAILED"
 
                         task_execution.finish(
@@ -432,6 +505,11 @@ class ExecutionEngine:
                         )
 
                         self._save_task_execution(task_execution)
+
+                        self._record_task_execution(
+                            task_id,
+                            "FAILED"
+                        )
 
                         logger.error(
                             f"Task {task_id} failed due to a permanent "
@@ -460,6 +538,8 @@ class ExecutionEngine:
             dag_run.finish(dag_status)
             self._save_dag_run(dag_run)
 
+            self._record_dag_run(dag_status)
+
             logger.info(
                 f"DAG {self.dag.dag_id} finished with status "
                 f"{dag_run.status}"
@@ -472,8 +552,12 @@ class ExecutionEngine:
             if dag_run.status == "RUNNING":
                 dag_run.finish("FAILED")
                 self._save_dag_run(dag_run)
+                self._record_dag_run("FAILED")
 
             raise
+
+        finally:
+            ACTIVE_DAG_RUNS.dec()
 
     # --------------------------------------------------
     # Recover an interrupted DAG run
@@ -571,6 +655,9 @@ class ExecutionEngine:
 
         blocked_tasks = set()
 
+        # Track this recovered DAG run as active.
+        ACTIVE_DAG_RUNS.inc()
+
         try:
             for task_id in execution_order:
 
@@ -615,9 +702,15 @@ class ExecutionEngine:
                             task_execution_db_id
                         )
 
+                        self._record_task_execution(
+                            task_id,
+                            "BLOCKED"
+                        )
+
                     task.status = "BLOCKED"
                     continue
 
+                # Previously completed tasks are not counted again.
                 if (
                     task_execution is not None
                     and task_execution.status == "SUCCESS"
@@ -708,6 +801,11 @@ class ExecutionEngine:
 
                         self._save_task_attempt(latest_attempt)
 
+                        self._record_task_attempt(
+                            task_id,
+                            "FAILED"
+                        )
+
                         logger.warning(
                             f"Task {task_id}, attempt "
                             f"{latest_attempt.attempt_number}, was interrupted"
@@ -766,6 +864,11 @@ class ExecutionEngine:
 
                     self._save_task_execution(task_execution)
 
+                    self._record_task_execution(
+                        task_id,
+                        "FAILED"
+                    )
+
                     logger.error(
                         f"Task {task_id} cannot be resumed because its "
                         f"retry limit of {task.max_retries} was exhausted"
@@ -801,14 +904,30 @@ class ExecutionEngine:
                     self._save_task_attempt(task_attempt)
 
                     try:
-                        self._execute_task(task)
+                        # Measure the duration of this recovered attempt.
+                        with TASK_ATTEMPT_DURATION.labels(
+                            dag_id=self.dag.dag_id,
+                            task_id=task_id
+                        ).time():
+                            self._execute_task(task)
 
                         task.status = "SUCCESS"
+
                         task_attempt.finish("SUCCESS")
                         self._save_task_attempt(task_attempt)
 
+                        self._record_task_attempt(
+                            task_id,
+                            "SUCCESS"
+                        )
+
                         task_execution.finish("SUCCESS")
                         self._save_task_execution(task_execution)
+
+                        self._record_task_execution(
+                            task_id,
+                            "SUCCESS"
+                        )
 
                         logger.info(
                             f"Task {task_id} completed successfully "
@@ -818,17 +937,23 @@ class ExecutionEngine:
                         task_succeeded = True
                         break
 
-                    # Retry only exceptions configured for this task.
                     except task.retryable_exceptions as error:
 
                         task_attempt.finish("FAILED", error=error)
                         self._save_task_attempt(task_attempt)
+
+                        self._record_task_attempt(
+                            task_id,
+                            "FAILED"
+                        )
 
                         if task.retry_count < task.max_retries:
 
                             task.retry_count += 1
                             task_execution.record_retry()
                             self._save_task_execution(task_execution)
+
+                            self._record_task_retry(task_id)
 
                             task.status = "RETRYING"
 
@@ -850,8 +975,18 @@ class ExecutionEngine:
                         else:
 
                             task.status = "FAILED"
-                            task_execution.finish("FAILED", error=error)
+
+                            task_execution.finish(
+                                "FAILED",
+                                error=error
+                            )
+
                             self._save_task_execution(task_execution)
+
+                            self._record_task_execution(
+                                task_id,
+                                "FAILED"
+                            )
 
                             logger.error(
                                 f"Task {task_id} failed after exhausting "
@@ -865,9 +1000,24 @@ class ExecutionEngine:
                         task_attempt.finish("FAILED", error=error)
                         self._save_task_attempt(task_attempt)
 
+                        self._record_task_attempt(
+                            task_id,
+                            "FAILED"
+                        )
+
                         task.status = "FAILED"
-                        task_execution.finish("FAILED", error=error)
+
+                        task_execution.finish(
+                            "FAILED",
+                            error=error
+                        )
+
                         self._save_task_execution(task_execution)
+
+                        self._record_task_execution(
+                            task_id,
+                            "FAILED"
+                        )
 
                         logger.error(
                             f"Task {task_id} failed due to a permanent "
@@ -896,6 +1046,8 @@ class ExecutionEngine:
             dag_run.finish(dag_status)
             self._save_dag_run(dag_run)
 
+            self._record_dag_run(dag_status)
+
             logger.info(
                 f"Recovered DAG {self.dag.dag_id} finished with status "
                 f"{dag_run.status}"
@@ -909,4 +1061,9 @@ class ExecutionEngine:
                 dag_run.finish("FAILED")
                 self._save_dag_run(dag_run)
 
+                self._record_dag_run("FAILED")
+
             raise
+
+        finally:
+            ACTIVE_DAG_RUNS.dec()
