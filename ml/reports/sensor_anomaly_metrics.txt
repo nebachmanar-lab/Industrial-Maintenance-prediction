@@ -1,0 +1,8 @@
+=== sensor_anomaly: how unusual the sensor reading is (higher = more unusual) ===
+algorithm: isolation_forest   train rows: 7524   test rows: 1881
+train period 2020-02-08 13:30:47 -> 2020-02-08 15:43:58
+test  period 2020-02-08 15:43:59 -> 2020-02-08 16:16:47
+alert threshold 0.5843 (99th pct of train), watch 0.5498 (95th pct)
+false alarm rate on held-out normal data: 2.818% (train 1.010%, target ~1%)
+synthetic stress test (2 sensors shifted on 10% of test rows): shift_2_std -> 9% detected, shift_3_std -> 20% detected, shift_5_std -> 35% detected
+The sensor data has no fault labels. test_false_alarm_rate is measured on held-out NORMAL data; synthetic_detection_rate is a stress test with artificially shifted sensors, not real faults.

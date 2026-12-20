@@ -1,0 +1,12 @@
+=== machine_failure: probability that the machine fails ===
+algorithm: random_forest   train rows: 8000   test rows: 2000
+candidates (5-fold CV on train only):
+  logistic_regression    PR-AUC 0.501   ROC-AUC 0.916
+  random_forest          PR-AUC 0.900   ROC-AUC 0.975
+  gradient_boosting      PR-AUC 0.888   ROC-AUC 0.978
+alert threshold (chosen on train, max F2): 0.407
+TEST  positives in test: 68 of 2000 (base rate 0.034)
+      ROC-AUC 0.978   PR-AUC 0.892 (random = 0.034)   Brier 0.0078
+      precision 0.949   recall 0.824   F1 0.882   F2 0.846
+      confusion: TN 1929  FP 3  FN 12  TP 56
+      feature importance (drop in PR-AUC when shuffled): rotational_speed_rpm 0.289, temp_diff_k 0.236, wear_torque 0.163, power_w 0.106, type 0.035

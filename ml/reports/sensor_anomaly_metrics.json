@@ -1,0 +1,24 @@
+{
+  "algorithm": "isolation_forest",
+  "note": "The sensor data has no fault labels. test_false_alarm_rate is measured on held-out NORMAL data; synthetic_detection_rate is a stress test with artificially shifted sensors, not real faults.",
+  "train_rows": 7524,
+  "test_rows": 1881,
+  "alert_threshold": 0.5842623817921259,
+  "watch_threshold": 0.549827507602591,
+  "train_false_alarm_rate": 0.010101010101010102,
+  "test_false_alarm_rate": 0.028176501860712386,
+  "test_watch_rate": 0.12440191387559808,
+  "synthetic_detection_rate": {
+    "shift_2_std": 0.0851063829787234,
+    "shift_3_std": 0.20212765957446807,
+    "shift_5_std": 0.34574468085106386
+  },
+  "train_period": [
+    "2020-02-08 13:30:47",
+    "2020-02-08 15:43:58"
+  ],
+  "test_period": [
+    "2020-02-08 15:43:59",
+    "2020-02-08 16:16:47"
+  ]
+}

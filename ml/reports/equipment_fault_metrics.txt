@@ -1,0 +1,12 @@
+=== equipment_fault: probability that the equipment is faulty ===
+algorithm: gradient_boosting   train rows: 6137   test rows: 1535
+candidates (5-fold CV on train only):
+  logistic_regression    PR-AUC 0.628   ROC-AUC 0.761
+  random_forest          PR-AUC 0.944   ROC-AUC 0.980
+  gradient_boosting      PR-AUC 0.948   ROC-AUC 0.980
+alert threshold (chosen on train, max F2): 0.139
+TEST  positives in test: 153 of 1535 (base rate 0.100)
+      ROC-AUC 0.983   PR-AUC 0.959 (random = 0.100)   Brier 0.0144
+      precision 0.873   recall 0.902   F1 0.887   F2 0.896
+      confusion: TN 1362  FP 20  FN 15  TP 138
+      feature importance (drop in PR-AUC when shuffled): temperature 0.281, vibration 0.185, pressure 0.100, humidity 0.038, location 0.001
