@@ -1,3 +1,5 @@
+# Import ContextVar to share the logical date with tasks.
+from contextvars import ContextVar
 
 # Import logging to record execution events.
 import logging
@@ -104,6 +106,9 @@ logging.basicConfig(
 
 # Create a logger for this module.
 logger = logging.getLogger(__name__)
+
+# Logical date of the run being executed, readable by tasks (used by backfill).
+LOGICAL_DATE = ContextVar("logical_date")
 
 
 # Define the main execution engine.
@@ -327,6 +332,7 @@ class ExecutionEngine:
         )
 
         dag_run.start()
+        LOGICAL_DATE.set(dag_run.logical_date)
         self.dag_runs.append(dag_run)
         self._save_dag_run(dag_run)
 
@@ -598,6 +604,7 @@ class ExecutionEngine:
         dag_run.status = "RUNNING"
         dag_run.start_time = stored_run["start_time"]
         dag_run.end_time = None
+        LOGICAL_DATE.set(dag_run.logical_date)
 
         self.dag_runs.append(dag_run)
 

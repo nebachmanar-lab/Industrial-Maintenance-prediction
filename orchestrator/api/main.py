@@ -14,6 +14,12 @@ from api.routes import router
 
 # Import the function that builds the real pipeline DAG.
 from run_pipeline import build_dag
+from pipeline.api_ingestion import ingest_api
+from pipeline.sql_etl_elt import ingest_sql, etl_summary, elt_summary
+from pipeline.daily_summary import daily_summary
+from core.execution_engine import LOGICAL_DATE
+from core.dag_manager import DAG
+from core.task import Task
 
 
 # -------------------------
@@ -52,6 +58,40 @@ def create_scheduler():
         interval_seconds=60,
         run_immediately=False
     )
+
+    # API ingestion: read the sensor simulator and UPSERT into PostgreSQL.
+    api_dag = DAG("sensor_api_ingestion")
+    api_dag.add_task(Task("ingest_api", ingest_api, max_retries=2))
+    scheduler.register_dag(api_dag, interval_seconds=60, run_immediately=False)
+
+    # SQL ingestion, then ETL and ELT side by side.
+    sql_dag = DAG("sql_etl_elt")
+    sql_dag.add_task(Task("ingest_sql", ingest_sql, max_retries=2))
+    sql_dag.add_task(Task("etl_summary", etl_summary))
+    sql_dag.add_task(Task("elt_summary", elt_summary))
+    sql_dag.add_dependency("ingest_sql", "etl_summary")
+    sql_dag.add_dependency("ingest_sql", "elt_summary")
+    scheduler.register_dag(sql_dag, interval_seconds=3600, run_immediately=False)
+
+    # Daily summary: each run handles the day of its logical date (backfill).
+    daily_dag = DAG("daily_summary")
+    daily_dag.add_task(Task("summarize_day", lambda: daily_summary(LOGICAL_DATE.get().date())))
+    scheduler.register_dag(daily_dag, interval_seconds=86400, run_immediately=False)
+
+    # Recovery demo: a slow middle step that can be interrupted.
+    def slow_step():
+        import time
+        print("Slow step started: kill the server now (30 s)")
+        time.sleep(30)
+        print("Slow step finished")
+
+    demo_dag = DAG("recovery_demo")
+    demo_dag.add_task(Task("step_1", lambda: print("Step 1 done")))
+    demo_dag.add_task(Task("step_2_slow", slow_step))
+    demo_dag.add_task(Task("step_3", lambda: print("Step 3 done")))
+    demo_dag.add_dependency("step_1", "step_2_slow")
+    demo_dag.add_dependency("step_2_slow", "step_3")
+    scheduler.register_dag(demo_dag, interval_seconds=86400, run_immediately=False)
 
     return scheduler
 

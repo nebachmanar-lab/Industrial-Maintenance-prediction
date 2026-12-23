@@ -1,0 +1,8 @@
+.pipeline/
+__pycache__/
+*.pyc
+.env
+logs/
+data_lake/
+.pytest_cache/
+.vscode/
