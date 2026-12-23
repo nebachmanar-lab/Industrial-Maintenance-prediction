@@ -1,4 +1,3 @@
-
 # Import required modules.
 import logging
 from contextlib import asynccontextmanager
@@ -8,12 +7,13 @@ from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
 # Import orchestrator components.
 from core.metadata_store import MetadataStore
-from core.task import Task
-from core.dag_manager import DAG
 from core.scheduler import Scheduler
 
 # Import the API router.
 from api.routes import router
+
+# Import the function that builds the real pipeline DAG.
+from run_pipeline import build_dag
 
 
 # -------------------------
@@ -25,54 +25,12 @@ logger = logging.getLogger(__name__)
 
 
 # -------------------------
-# TASK DEFINITIONS
-# -------------------------
-
-# Simulate retrieving sensor data.
-def fetch_sensor_data():
-    print("Fetching industrial sensor data...")
-
-
-# Simulate validating sensor measurements.
-def validate_sensor_data():
-    print("Validating sensor measurements...")
-
-
-# Simulate storing sensor measurements.
-def store_sensor_data():
-    print("Saving measurements...")
-
-
-# -------------------------
 # SCHEDULER CONFIGURATION
 # -------------------------
 
 def create_scheduler():
 
-    # Create the predictive maintenance DAG.
-    dag = DAG(
-        dag_id="predictive_maintenance",
-        description="Scheduled predictive maintenance workflow"
-    )
-
-    # Register tasks.
-    dag.add_task(
-        Task("fetch_data", fetch_sensor_data)
-    )
-
-    dag.add_task(
-        Task("validate_data", validate_sensor_data)
-    )
-
-    dag.add_task(
-        Task("store_data", store_sensor_data)
-    )
-
-    # Define task dependencies.
-    dag.add_dependency("fetch_data", "validate_data")
-    dag.add_dependency("validate_data", "store_data")
-
-    # Create PostgreSQL metadata storage.
+    # Create PostgreSQL metadata storage (execution history).
     metadata_store = MetadataStore()
 
     # Create the scheduler.
@@ -81,11 +39,18 @@ def create_scheduler():
         metadata_store=metadata_store
     )
 
-    # Register the DAG.
+    # Register the real pipeline: runs every hour, or manually from the API.
     scheduler.register_dag(
-        dag,
-        interval_seconds=5,
-        run_immediately=True
+        build_dag("batch"),
+        interval_seconds=3600,
+        run_immediately=False
+    )
+
+    # Simulated streaming: every 60 seconds, process the next micro-batch.
+    scheduler.register_dag(
+        build_dag("stream"),
+        interval_seconds=60,
+        run_immediately=False
     )
 
     return scheduler

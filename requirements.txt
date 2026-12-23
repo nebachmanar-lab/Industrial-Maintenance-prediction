@@ -1,0 +1,14 @@
+pandas<3
+numpy
+scikit-learn==1.7.2
+joblib
+matplotlib
+psycopg2-binary
+psycopg[binary]
+python-dotenv
+prometheus_client
+fastapi
+uvicorn
+dash
+plotly
+pytest
